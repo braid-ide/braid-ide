@@ -1,0 +1,143 @@
+name: Nightly release
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+concurrency: nightly-release
+permissions:
+  contents: read
+
+env:
+  JUMP_API: https://jump.frankmayer.dev/api/v1/repositories/braid_ide
+
+jobs:
+  check:
+    name: Check Jump main against GitHub releases
+    runs-on: ubuntu-24.04
+    outputs:
+      revision: ${{ steps.main.outputs.revision }}
+      tag: ${{ steps.main.outputs.tag }}
+      build: ${{ steps.main.outputs.build }}
+    steps:
+      - name: Resolve main and check its release tag
+        id: main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          revision=$(curl -fsSL --retry 3 "$JUMP_API/bookmarks/main" | jq -er '.revision | select(test("^r[0-9]+$"))')
+          tag="v0.${revision#r}.0"
+          status=$(curl -sSL --retry 3 -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$tag")
+          case "$status" in
+            200) build=false ;;
+            404) build=true ;;
+            *) echo "Release lookup for $tag failed with HTTP $status" >&2; exit 1 ;;
+          esac
+          printf 'revision=%s\ntag=%s\nbuild=%s\n' "$revision" "$tag" "$build" | tee -a "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-amd64
+            runner: windows-2025
+          - platform: linux-amd64
+            runner: ubuntu-24.04
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+          - platform: macos-arm64
+            runner: xcode-27
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Download the pinned Jump revision
+        env:
+          REVISION: ${{ needs.check.outputs.revision }}
+        run: |
+          curl -fsSL --retry 3 "$JUMP_API/revisions/$REVISION/archive.tar.gz" | tar -xz
+      - name: Set up Bazelisk
+        uses: bazel-contrib/setup-bazel@0.19.2
+        with:
+          bazelisk-version: "1.31.0"
+      - name: Build Braid in release mode
+        run: bazel build --config=release //:braid_ide
+      - name: Package the native application
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          mkdir dist
+          case "$RUNNER_OS" in
+            Windows) cp bazel-bin/src/braid_ide.exe "dist/Braid-$PLATFORM.exe" ;;
+            Linux) cp bazel-bin/src/Braid.AppImage "dist/Braid-$PLATFORM.AppImage" ;;
+            macOS) ditto -c -k --keepParent bazel-bin/src/Braid.app "dist/Braid-$PLATFORM.zip" ;;
+          esac
+      - name: Upload ${{ matrix.platform }} package
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Collect all four packages
+        uses: actions/download-artifact@v8.0.2
+        with:
+          merge-multiple: true
+          path: dist
+      - name: Publish packages under the Jump version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+          REVISION: ${{ needs.check.outputs.revision }}
+        run: |
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$TAG" --notes "[Braid source at $REVISION]($JUMP_API/revisions/$REVISION/archive.tar.gz)"
+
+  tap:
+    name: Sync Homebrew cask
+    needs: [check, publish]
+    if: >-
+      !cancelled() && needs.check.result == 'success' &&
+      (needs.check.outputs.build == 'false' || needs.publish.result == 'success')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out release tooling
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check out Homebrew tap
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: braid-ide/homebrew-tap
+          token: ${{ secrets.RELEASE_TOKEN }}
+          path: tap
+      - name: Generate the cask from release checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          mkdir -p tap/Casks
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" | python3 cask.py > tap/Casks/braid.rb
+      - name: Push the cask if it changed
+        working-directory: tap
+        run: |
+          git add Casks/braid.rb
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "Update Braid to ${{ needs.check.outputs.tag }}"
+          git push
