@@ -81,7 +81,9 @@ jobs:
         with:
           bazelisk-version: "1.31.0"
       - name: Build Braid in release mode
-        run: bazel build --config=release //:braid_ide
+        env:
+          BRAID_REVISION: ${{ needs.check.outputs.revision }}
+        run: bazel build --config=release --repo_env=BRAID_REVISION //:braid_ide
       - name: Package the native application
         env:
           PLATFORM: ${{ matrix.platform }}
