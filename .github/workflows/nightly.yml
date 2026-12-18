@@ -15,7 +15,7 @@ env:
 jobs:
   check:
     name: Check Jump main against GitHub releases
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     outputs:
       revision: ${{ steps.main.outputs.revision }}
       tag: ${{ steps.main.outputs.tag }}
@@ -36,6 +36,18 @@ jobs:
             *) echo "Release lookup for $tag failed with HTTP $status" >&2; exit 1 ;;
           esac
           printf 'revision=%s\ntag=%s\nbuild=%s\n' "$revision" "$tag" "$build" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Download the pinned Jump source archive
+        if: steps.main.outputs.build == 'true'
+        env:
+          REVISION: ${{ steps.main.outputs.revision }}
+        run: curl -fsSL --retry 3 "$JUMP_API/revisions/$REVISION/archive.tar.gz" -o source.tar.gz
+      - name: Share the source archive with all builders
+        if: steps.main.outputs.build == 'true'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: source
+          path: source.tar.gz
 
   build:
     name: Build ${{ matrix.platform }}
@@ -58,11 +70,12 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Download the pinned Jump revision
-        env:
-          REVISION: ${{ needs.check.outputs.revision }}
-        run: |
-          curl -fsSL --retry 3 "$JUMP_API/revisions/$REVISION/archive.tar.gz" | tar -xz
+      - name: Download the shared source archive
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: source
+      - name: Extract Braid source
+        run: tar -xzf source.tar.gz
       - name: Set up Bazelisk
         uses: bazel-contrib/setup-bazel@0.19.2
         with:
@@ -75,14 +88,14 @@ jobs:
         run: |
           mkdir dist
           case "$RUNNER_OS" in
-            Windows) cp bazel-bin/src/braid_ide.exe "dist/Braid-$PLATFORM.exe" ;;
+            Windows) 7z a -tzip "dist/Braid-$PLATFORM.zip" bazel-bin/src/braid_ide.exe bazel-bin/src/braid-ide.exe ;;
             Linux) cp bazel-bin/src/Braid.AppImage "dist/Braid-$PLATFORM.AppImage" ;;
             macOS) ditto -c -k --keepParent bazel-bin/src/Braid.app "dist/Braid-$PLATFORM.zip" ;;
           esac
       - name: Upload ${{ matrix.platform }} package
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: ${{ matrix.platform }}
+          name: package-${{ matrix.platform }}
           path: dist/*
           if-no-files-found: error
 
@@ -96,6 +109,7 @@ jobs:
       - name: Collect all four packages
         uses: actions/download-artifact@v8.0.2
         with:
+          pattern: package-*
           merge-multiple: true
           path: dist
       - name: Publish packages under the Jump version
